@@ -16,7 +16,12 @@ import requests
 HERE = Path(__file__).resolve().parent
 REPO_MODELS = HERE.parent.parent / "Wake Word" / "models"
 RATE = 16000
+MIC_GAINS = {"kiyo": 7.0, "seiren": 5.0, "jlab": 4.0}
+DEFAULT_GAIN = 5.0
 CHUNK = 1280
+SPEAKER_RATE = 48000
+STOP_PHRASES = {"stop", "stop it", "stop talking", "cancel", "never mind", "nevermind", "be quiet", "enough",
+                "that's enough"}
 
 parser = argparse.ArgumentParser(description="BellAi wake word listener")
 parser.add_argument("--model", default=str(HERE / "BellAi.onnx") if (HERE / "BellAi.onnx").exists() else str(REPO_MODELS / "BellAi.onnx"),
@@ -24,10 +29,15 @@ parser.add_argument("--model", default=str(HERE / "BellAi.onnx") if (HERE / "Bel
 parser.add_argument("--mic", default="Razer", help="part of the microphone's name (see --list-mics)")
 parser.add_argument("--list-mics", action="store_true", help="list microphones and exit")
 parser.add_argument("--threshold", type=float, default=0.5, help="0-1; raise it if BellAi wakes up by mistake")
-parser.add_argument("--gain", type=float, default=5.0, help="boosts the mic in software (default 5, tuned for the Razer Seiren Mini across a room)")
-parser.add_argument("--api", default="http://127.0.0.1:8000", help="the Pi API (api.py)")
+parser.add_argument("--gain", type=float, default=None, help="boosts the mic in software (default: picked from the mic's name, see MIC_GAINS)")
+parser.add_argument("--api", default="http://127.0.0.1:8000/api", help="the Pi API (api.py)")
 parser.add_argument("--server", default="", help="AI server to check when woken, e.g. http://<ai-server>:11434")
-parser.add_argument("--tts", default="", help="optional voice API to speak replies, e.g. http://<ai-server>:9880")
+parser.add_argument("--tts", default="", help="optional BellAI voice server to speak replies in the BellAi voice, e.g. http://<ai-server>:8000")
+parser.add_argument("--speaker", default="",
+                    help="Bluetooth speaker address to connect at startup and reconnect if it drops, e.g. 78:66:F3:56:5C:23")
+parser.add_argument("--interrupt-threshold", type=float, default=0.7,
+                    help="0-1; saying BellAi over a spoken reply stops it and asks again (higher than --threshold so "
+                         "BellAi's own voice is less likely to set it off)")
 parser.add_argument("--wake-sound", default=next((str(HERE / f) for f in ("listening.wav", "wake.wav") if (HERE / f).exists()), ""),
                     help="played when BellAi is heard and starts listening (default: listening.wav, else wake.wav, else a built-in chime)")
 parser.add_argument("--startup-sound", default=str(HERE / "waking_up.wav"),
@@ -71,11 +81,13 @@ class Mic:
     def __init__(self, name):
         """Starts arecord on the chosen mic and a background thread that reads from it."""
         device, desc = find_mic(name)
+        if args.gain is None:
+            args.gain = gain_for(desc)
         self.proc = subprocess.Popen(["arecord", "-q", "-D", device, "-f", "S16_LE", "-r", str(RATE), "-c", "1",
                                       "-t", "raw"], stdout=subprocess.PIPE)
         self.q = queue.Queue()
         threading.Thread(target=self._reader, daemon=True).start()
-        log(f"Listening on {desc}")
+        log(f"Listening on {desc} (gain {args.gain:g})")
 
     def _reader(self):
         """Keeps reading the mic into a queue so audio never backs up while BellAi is busy."""
@@ -123,6 +135,11 @@ class WavFile:
         pass
 
 
+def gain_for(desc):
+    """Picks the mic boost from the mic's name, using MIC_GAINS; other mics get DEFAULT_GAIN."""
+    return next((g for key, g in MIC_GAINS.items() if key in desc.lower()), DEFAULT_GAIN)
+
+
 def boost(chunk):
     """Makes the audio louder by --gain, without letting it clip past the loudest possible value."""
     if args.gain == 1.0:
@@ -138,6 +155,23 @@ def level_db(chunk):
 player = None
 
 
+def connect_speaker(tries=10):
+    """Connects the Bluetooth speaker from --speaker, retrying while it powers on; returns True once connected."""
+    if not (args.speaker and shutil.which("bluetoothctl")):
+        return False
+    for _ in range(tries):
+        info = subprocess.run(["bluetoothctl", "info", args.speaker], capture_output=True, text=True).stdout
+        if "Connected: yes" in info:
+            return True
+        try:
+            subprocess.run(["bluetoothctl", "connect", args.speaker], capture_output=True, text=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(2)
+    log(f"Bluetooth speaker {args.speaker} isn't connecting. Is it on, nearby, and not connected to a phone?")
+    return False
+
+
 def play(path, wait=True):
     """Plays a .wav file through the speaker, if the file exists; with wait=False it plays in the background
     while listening continues."""
@@ -145,7 +179,13 @@ def play(path, wait=True):
     if not (path and Path(path).exists() and shutil.which("aplay")):
         return
     if wait:
-        subprocess.run(["aplay", "-q", str(path)], check=False)
+        for _ in range(3):
+            r = subprocess.run(["aplay", "-q", str(path)], capture_output=True, text=True)
+            if r.returncode == 0:
+                return
+            connect_speaker(tries=3)
+            time.sleep(0.3)
+        log(f"couldn't play {Path(path).name} (aplay exit code {r.returncode}: {r.stderr.strip() or 'no message'})")
     elif player is None or player.poll() is not None:
         player = subprocess.Popen(["aplay", "-q", str(path)])
 
@@ -208,23 +248,75 @@ def to_webm(audio):
 
 
 def speak(text):
-    """Sends the reply to the voice API and plays the audio it returns."""
+    """Gets the reply spoken in the BellAi voice from the voice server and returns the .wav path, or None."""
     try:
-        r = requests.post(f"{args.tts}/tts", json={"text": text, "stream": False}, timeout=60)
+        r = requests.post(f"{args.tts}/speak", json={"text": text}, timeout=60)
         r.raise_for_status()
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            f.write(r.content)
-        play(f.name)
-        Path(f.name).unlink(missing_ok=True)
     except requests.RequestException as e:
-        log(f"couldn't speak the reply ({e})")
+        return log(f"couldn't speak the reply ({e})")
+    with tempfile.NamedTemporaryFile(prefix="bellai_reply_", suffix=".wav", delete=False) as f:
+        f.write(r.content)
+    return f.name
 
 
-def ask(audio):
-    """Sends the command to api.py (POST /audio) for Whisper and the AI server, then prints the reply."""
+def to_raw(path):
+    """Converts a sound file to raw 48 kHz mono audio, the format the reply stream plays."""
+    return subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(path), "-ar", str(SPEAKER_RATE), "-ac", "1",
+                           "-f", "s16le", "-"], check=True, capture_output=True).stdout
+
+
+def play_reply(path, source, model):
+    """Plays the spoken reply while still listening; if "BellAi" is said over it, the reply stops and the listening
+    chime plays in the same audio stream (so the Bluetooth speaker never drops it), then returns True."""
     try:
-        r = requests.post(f"{args.api}/audio", files={"audio_file": ("command.webm", to_webm(audio), "audio/webm")},
-                          timeout=args.timeout)
+        reply = to_raw(path)
+    finally:
+        Path(path).unlink(missing_ok=True)
+    proc = subprocess.Popen(["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", str(SPEAKER_RATE), "-c", "1"],
+                            stdin=subprocess.PIPE)
+    stop = threading.Event()
+
+    def feed():
+        """Writes the reply to the speaker a tenth of a second at a time so it can be stopped partway."""
+        step = SPEAKER_RATE // 10 * 2
+        try:
+            for i in range(0, len(reply), step):
+                if stop.is_set():
+                    return
+                proc.stdin.write(reply[i:i + step])
+                proc.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            pass
+
+    writer = threading.Thread(target=feed, daemon=True)
+    writer.start()
+    try:
+        while writer.is_alive():
+            chunk = source.read()
+            if chunk is None:
+                break
+            score = max(model.predict(chunk).values())
+            if score >= args.interrupt_threshold:
+                stop.set()
+                writer.join()
+                log(f"Heard BellAi over the reply ({score:.2f}), asking again")
+                if args.wake_sound and Path(args.wake_sound).exists():
+                    proc.stdin.write(to_raw(args.wake_sound))
+                return True
+        writer.join()
+        return False
+    finally:
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        proc.wait()
+
+
+def post(path, **kwargs):
+    """Posts to api.py and returns its JSON reply, or None after saying what went wrong."""
+    try:
+        r = requests.post(f"{args.api}/{path}", timeout=args.timeout, **kwargs)
     except requests.ConnectionError:
         return connection_dropped(f"can't reach the Pi API at {args.api}. Is api.py running?")
     except requests.Timeout:
@@ -236,10 +328,59 @@ def ask(audio):
         return log("Didn't catch that. Try again.")
     if not r.ok:
         return log(f"Error {r.status_code}: {r.text[:200]}")
-    reply = r.json().get("response", "")
+    return r.json()
+
+
+def is_stop(text):
+    """True if the last thing said is just "stop" (or another STOP_PHRASES), said once or repeated, with or without
+    "BellAi" in front; earlier words are ignored since they can be the end of the reply the mic picked up."""
+    sentences = [part for part in re.split(r"[.!?\n]+", text) if part.strip()]
+    words = re.sub(r"[^a-z' ]", " ", (sentences or [""])[-1].lower()).split()
+    words = [w for w in words if w not in ("bellai", "bella", "bell", "ai", "hey", "please", "okay", "ok")]
+    return " ".join(dict.fromkeys(words)) in STOP_PHRASES
+
+
+def ask(audio):
+    """Sends the command to api.py: /audio turns it into text with Whisper, then /chat gets the AI server's reply;
+    returns the spoken reply's .wav path when --tts is set."""
+    heard = post("audio", files={"audio_file": ("command.webm", to_webm(audio), "audio/webm")})
+    if not heard:
+        return
+    text = heard.get("transcript", "")
+    log(f"You said: {text}")
+    if is_stop(text):
+        return log("Stopped")
+    answer = post("chat", json={"request": text})
+    if not answer:
+        return
+    reply = answer.get("response", "")
     log(f"BellAi: {reply}")
     if args.tts and reply:
-        speak(reply)
+        return speak(reply)
+
+
+def respond(source, model, recent, chimed=False):
+    """Handles one wake-up: chime (unless the reply stream already did), record the command, get the reply and
+    speak it; returns True if "BellAi" was said again over the spoken reply."""
+    model.reset()
+    if not chimed:
+        play(args.wake_sound)
+        source.flush()
+    if args.server and not server_up(args.server):
+        connection_dropped(f"the AI server at {args.server} isn't answering")
+        return False
+    audio = record_command(source, float(np.percentile(recent, 20)))
+    play(args.done_sound)
+    if audio is None:
+        log(f"No command heard within {args.wait_seconds:.0f} s")
+        return False
+    log(f"Sending {len(audio) / RATE:.1f} s of audio")
+    reply_wav = ask(audio)
+    if not reply_wav:
+        return False
+    model.reset()
+    source.flush()
+    return play_reply(reply_wav, source, model)
 
 
 def main():
@@ -265,6 +406,10 @@ def main():
         args.wake_sound = str(Path(tempfile.gettempdir()) / "bellai_chime.wav")
         make_chime(args.wake_sound)
 
+    if args.wav and args.gain is None:
+        args.gain = DEFAULT_GAIN
+    if args.speaker:
+        log(f"Bluetooth speaker {args.speaker} " + ("connected" if connect_speaker() else "not connected yet"))
     source = WavFile(args.wav) if args.wav else Mic(args.mic)
     recent = deque(maxlen=int(3 * RATE / CHUNK))
     log(f"Say \"BellAi\" (threshold {args.threshold})")
@@ -286,19 +431,9 @@ def main():
         if score < args.threshold:
             continue
         log(f"Heard BellAi ({score:.2f})")
-        model.reset()
-        play(args.wake_sound)
-        source.flush()
-        if args.server and not server_up(args.server):
-            connection_dropped(f"the AI server at {args.server} isn't answering")
-            continue
-        audio = record_command(source, float(np.percentile(recent, 20)))
-        play(args.done_sound)
-        if audio is None:
-            log(f"No command heard within {args.wait_seconds:.0f} s")
-        else:
-            log(f"Sending {len(audio) / RATE:.1f} s of audio")
-            ask(audio)
+        chimed = False
+        while respond(source, model, recent, chimed):
+            chimed = True
         model.reset()
         source.flush()
 
